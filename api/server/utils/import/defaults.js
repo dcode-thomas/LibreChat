@@ -1,6 +1,7 @@
 const { logger, getTenantId } = require('@librechat/data-schemas');
 const { EModelEndpoint, openAISettings, anthropicSettings } = require('librechat-data-provider');
 const { getModelsConfig } = require('~/server/controllers/ModelController');
+const { getEndpointsConfig } = require('~/server/services/Config');
 
 /**
  * Last-resort hardcoded defaults used only when the runtime models config is
@@ -87,11 +88,31 @@ const EXCLUDED_FORK_ENDPOINTS = new Set([
 ]);
 
 /**
+ * The endpoints this deployment actually serves to the user. The models config also
+ * carries default model lists for providers that are not set up (no key, not in
+ * ENDPOINTS), so a model list alone does not prove an endpoint is usable.
+ *
+ * @param {object} user - The requesting user ({ id, role, tenantId }).
+ * @returns {Promise<Set<string> | null>} Enabled endpoint keys, or null when unknown.
+ */
+async function resolveEnabledEndpoints(user) {
+  try {
+    const endpointsConfig = await getEndpointsConfig({ user });
+    const keys = endpointsConfig ? Object.keys(endpointsConfig) : [];
+    return keys.length > 0 ? new Set(keys) : null;
+  } catch (error) {
+    logger.warn(`[import] Failed to resolve enabled endpoints: ${error.message}`);
+    return null;
+  }
+}
+
+/**
  * Resolves an endpoint and model the requesting user can actually use, for
  * conversations cloned without a known source endpoint (shared forks, whose
  * original endpoint is stripped from the sanitized payload). Picks the first
  * preferred endpoint exposing models, then any other configured endpoint
- * (excluding stateful assistant endpoints, which a fork cannot resume), so a
+ * (excluding stateful assistant endpoints, which a fork cannot resume, and
+ * endpoints missing from the user's endpoints config when it is known), so a
  * deployment that doesn't expose OpenAI doesn't produce a conversation whose
  * first message is rejected by model validation. Falls back to OpenAI defaults
  * only when the runtime models config is empty or unavailable.
@@ -103,10 +124,10 @@ const EXCLUDED_FORK_ENDPOINTS = new Set([
  */
 async function resolveImportDefaultEndpoint({ requestUserId, userRole }) {
   try {
-    const modelsConfig = await getModelsConfig({
-      user: { id: requestUserId, role: userRole, tenantId: getTenantId() },
-    });
+    const user = { id: requestUserId, role: userRole, tenantId: getTenantId() };
+    const modelsConfig = await getModelsConfig({ user });
     if (modelsConfig) {
+      const enabledEndpoints = await resolveEnabledEndpoints(user);
       const orderedEndpoints = [
         ...DEFAULT_ENDPOINT_PREFERENCE,
         ...Object.keys(modelsConfig).filter(
@@ -115,6 +136,9 @@ async function resolveImportDefaultEndpoint({ requestUserId, userRole }) {
       ];
       for (const endpoint of orderedEndpoints) {
         if (EXCLUDED_FORK_ENDPOINTS.has(endpoint)) {
+          continue;
+        }
+        if (enabledEndpoints && !enabledEndpoints.has(endpoint)) {
           continue;
         }
         const model = pickFirstConfiguredModel(endpoint, modelsConfig);

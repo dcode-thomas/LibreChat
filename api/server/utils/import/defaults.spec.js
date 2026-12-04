@@ -1,9 +1,14 @@
 const { EModelEndpoint, openAISettings, anthropicSettings } = require('librechat-data-provider');
 
 const mockGetModelsConfig = jest.fn();
+const mockGetEndpointsConfig = jest.fn();
 
 jest.mock('~/server/controllers/ModelController', () => ({
   getModelsConfig: (...args) => mockGetModelsConfig(...args),
+}));
+
+jest.mock('~/server/services/Config', () => ({
+  getEndpointsConfig: (...args) => mockGetEndpointsConfig(...args),
 }));
 
 jest.mock('@librechat/data-schemas', () => {
@@ -201,5 +206,37 @@ describe('resolveImportDefaultEndpoint', () => {
       endpoint: EModelEndpoint.openAI,
       model: openAISettings.model.default,
     });
+  });
+});
+
+describe('resolveImportDefaultEndpoint with the enabled endpoints', () => {
+  it('skips an endpoint that has models but is not served by the deployment', async () => {
+    mockGetModelsConfig.mockResolvedValue({
+      [EModelEndpoint.openAI]: ['gpt-default'],
+      [EModelEndpoint.anthropic]: ['claude-a', 'claude-b'],
+    });
+    mockGetEndpointsConfig.mockResolvedValue({
+      [EModelEndpoint.anthropic]: { order: 1 },
+      [EModelEndpoint.agents]: { order: 2 },
+    });
+
+    const result = await resolveImportDefaultEndpoint({ requestUserId: 'u1', userRole: 'USER' });
+
+    expect(result).toEqual({ endpoint: EModelEndpoint.anthropic, model: 'claude-a' });
+    expect(mockGetEndpointsConfig).toHaveBeenCalledWith({
+      user: { id: 'u1', role: 'USER', tenantId: 'test-tenant' },
+    });
+  });
+
+  it('keeps the models-only choice when the enabled endpoints cannot be read', async () => {
+    mockGetModelsConfig.mockResolvedValue({
+      [EModelEndpoint.openAI]: ['gpt-default'],
+      [EModelEndpoint.anthropic]: ['claude-a'],
+    });
+    mockGetEndpointsConfig.mockRejectedValue(new Error('config unavailable'));
+
+    const result = await resolveImportDefaultEndpoint({ requestUserId: 'u1', userRole: 'USER' });
+
+    expect(result).toEqual({ endpoint: EModelEndpoint.openAI, model: 'gpt-default' });
   });
 });
